@@ -109,3 +109,35 @@ test("chat explains when both Gemini models are overloaded", async () => {
     );
   }
 });
+
+test("provider requests use the key header and never include it in the URL", async () => {
+  const dummy = "synthetic-key-for-tests";
+  let calls = 0;
+  const testApp = createApp(dummy, async (url, options) => {
+    calls++;
+    assert.equal(new URL(url).search, "");
+    assert.equal(options.headers["x-goog-api-key"], dummy);
+    assert.equal(options.redirect, "error");
+    assert.ok(options.signal instanceof AbortSignal);
+    return { ok: true, status: 200, json: async () => ({
+      candidates: [{ content: { parts: [{ text: "Safe mocked response" }] } }],
+    }) };
+  });
+  const server = testApp.listen(0, "127.0.0.1");
+  await new Promise(resolve => server.once("listening", resolve));
+  try {
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const body = JSON.stringify({ messages: [{ role: "user", text: "Test" }] });
+    const blocked = await fetch(origin + "/api/chat", {
+      method: "POST", headers: { "Content-Type": "application/json", Origin: "https://untrusted.example" }, body,
+    });
+    assert.equal(blocked.status, 403);
+    assert.equal(calls, 0);
+    const result = await fetch(origin + "/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body });
+    assert.equal(result.status, 200);
+    assert.equal(calls, 1);
+    assert.equal((await result.json()).reply, "Safe mocked response");
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});

@@ -3,11 +3,13 @@ const express = require("express");
 const path = require("node:path");
 
 const port = Number(process.env.PORT) || 3000;
+const host = process.env.HOST || "127.0.0.1";
 const model = process.env.GEMINI_MODEL || "gemini-3.8-flash";
 const fallbackModel = process.env.GEMINI_FALLBACK_MODEL || "gemini-3.6-flash";
 
 function loadGeminiApiKey() {
-  if (process.env.GEMINI_API_KEY) return process.env.GEMINI_API_KEY;
+  const configured = process.env.GEMINI_API_KEY?.trim();
+  if (configured && configured !== "your_gemini_api_key_here") return configured;
   if (process.platform !== "win32") return "";
 
   try {
@@ -32,6 +34,22 @@ function createApp(apiKey = loadGeminiApiKey(), fetchImpl = fetch) {
   const app = express();
 
   app.use(express.json({ limit: "32kb" }));
+  // A loopback service may be targeted by browser cross-origin or DNS rebinding
+  // requests. Require a local Host and matching Origin in local mode.
+  app.use("/api", (request, response, next) => {
+    if (!["127.0.0.1", "localhost", "::1"].includes(host)) return next();
+    try {
+      const destination = new URL("http://" + request.get("host"));
+      const origin = request.get("origin");
+      if (!["127.0.0.1", "localhost", "[::1]"].includes(destination.hostname) ||
+          (origin && new URL(origin).origin !== destination.origin)) {
+        return response.status(403).json({ error: "Only same-origin local requests are allowed." });
+      }
+    } catch {
+      return response.status(403).json({ error: "Invalid request origin." });
+    }
+    next();
+  });
   app.use(express.static(path.join(__dirname, "public")));
 
   app.get("/api/status", (_request, response) => {
@@ -64,7 +82,8 @@ function createApp(apiKey = loadGeminiApiKey(), fetchImpl = fetch) {
     try {
       const requestOptions = {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+        redirect: "error",
         body: JSON.stringify({
           systemInstruction: {
             parts: [
@@ -82,23 +101,23 @@ function createApp(apiKey = loadGeminiApiKey(), fetchImpl = fetch) {
       };
 
       const requestUrl = (modelName) =>
-        `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`;
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`;
+      const askProvider = (modelName) => fetchImpl(requestUrl(modelName), { ...requestOptions, signal: AbortSignal.timeout(20000) });
       let geminiResponse;
       for (let attempt = 0; attempt < 2; attempt += 1) {
-        geminiResponse = await fetchImpl(requestUrl(model), requestOptions);
+        geminiResponse = await askProvider(model);
         if (geminiResponse.status !== 503 || attempt === 1) break;
         await new Promise((resolve) => setTimeout(resolve, 800));
       }
 
       if (geminiResponse.status === 503 && fallbackModel !== model) {
         console.warn(`Gemini model ${model} is overloaded; trying ${fallbackModel}.`);
-        geminiResponse = await fetchImpl(requestUrl(fallbackModel), requestOptions);
+        geminiResponse = await askProvider(fallbackModel);
       }
 
       const result = await geminiResponse.json();
       if (!geminiResponse.ok) {
-        const providerMessage = result.error?.message || "unknown provider error";
-        console.error(`Gemini request failed (${geminiResponse.status}):`, providerMessage);
+        console.error(`Gemini request failed (HTTP ${geminiResponse.status}).`);
 
         if (geminiResponse.status === 503) {
           return response.status(503).json({
@@ -131,7 +150,7 @@ function createApp(apiKey = loadGeminiApiKey(), fetchImpl = fetch) {
 
       return response.json({ reply });
     } catch (error) {
-      console.error("Chat request failed:", error.message);
+      console.error("Chat request failed.");
       return response.status(502).json({
         error: "Mira couldn't connect right now. Please try again in a moment.",
       });
@@ -144,9 +163,10 @@ function createApp(apiKey = loadGeminiApiKey(), fetchImpl = fetch) {
 const app = createApp();
 
 if (require.main === module) {
-  app.listen(port, () => {
-    console.log(`Mira is ready at http://localhost:${port}`);
+  app.listen(port, host, () => {
+    console.log(`Mira is ready at http://${host}:${port}`);
   });
 }
 
 module.exports = { createApp };
+
